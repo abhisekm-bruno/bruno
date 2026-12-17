@@ -42,8 +42,20 @@ jobs:
             }
             report_progress &
             reporter=$!
-            status=0
-            sudo timeout -k 30s 25m snap install bruno --channel=latest/stable || status=$?
+            deadline=$((SECONDS + 25 * 60))
+            for attempt in 1 2 3; do
+              remaining=$((deadline - SECONDS))
+              if (( remaining <= 0 )); then status=124; break; fi
+              echo "Snap install attempt $attempt/3 ($remaining seconds left)"
+              status=0
+              sudo timeout -k 30s "$remaining" snap install bruno --channel=latest/stable 2>&1 | tee snap-install.log || status=$?
+              if (( status != 1 || attempt == 3 )); then break; fi
+              if ! grep -Fq 'net/http: timeout awaiting response headers' snap-install.log; then break; fi
+              delay=$((30 * attempt))
+              if (( SECONDS + delay >= deadline )); then break; fi
+              echo "::warning::Snap HTTP timeout on attempt $attempt. Retrying in $delay seconds."
+              sleep "$delay"
+            done
             kill "$reporter" 2>/dev/null || true
             if (( status != 0 )); then
               echo "::error::Snap installation failed (exit $status)."
