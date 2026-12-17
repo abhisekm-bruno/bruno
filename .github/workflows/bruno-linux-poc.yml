@@ -9,7 +9,7 @@ jobs:
   smoke:
     name: Ubuntu x64 / ${{ matrix.package }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: ${{ matrix.package == 'snap' && 35 || 15 }}
     strategy:
       fail-fast: false
       matrix:
@@ -34,7 +34,24 @@ jobs:
           if [[ "$PACKAGE" == snap ]]; then
             sudo systemctl enable --now snapd.socket
             timeout 120 sudo snap wait system seed.loaded
-            sudo snap install bruno --channel=latest/stable
+            # Report progress even when the non-interactive installer is silent.
+            report_progress() {
+              while sleep 60; do
+                timeout 10s snap tasks --last=install || echo "Snap task status unavailable"
+              done
+            }
+            report_progress &
+            reporter=$!
+            status=0
+            sudo timeout -k 30s 25m snap install bruno --channel=latest/stable || status=$?
+            kill "$reporter" 2>/dev/null || true
+            if (( status != 0 )); then
+              echo "::error::Snap installation failed (exit $status)."
+              timeout 10s snap changes || true
+              timeout 10s snap tasks --last=install || true
+              sudo journalctl -u snapd -n 80 --no-pager || true
+              exit "$status"
+            fi
             snap list bruno | tee installed.txt
           else
             flatpak remote-add --user --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
