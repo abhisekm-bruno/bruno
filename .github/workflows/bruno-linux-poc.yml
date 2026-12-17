@@ -4,12 +4,6 @@ on:
   workflow_dispatch:
 
 permissions: {}
-name: Bruno Linux package POC
-
-on:
-  workflow_dispatch:
-
-permissions: {}
 
 jobs:
   smoke:
@@ -105,66 +99,6 @@ jobs:
             systemctl --user --failed --no-pager || true
             sudo journalctl -u snapd -n 20 --no-pager || true
           fi
-          echo "::error::No persistent visible window with Bruno in its title. Check the display, sandbox and launch logs."
-          exit 1
-          CHECK
-
-jobs:
-  smoke:
-    name: Ubuntu x64 / ${{ matrix.package }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        package: [snap, flatpak]
-    env:
-      PACKAGE: ${{ matrix.package }}
-    steps:
-      - name: Prepare virtual display and package manager
-        run: |
-          set -euxo pipefail
-          dpkg --print-architecture
-          manager=flatpak
-          if [[ "$PACKAGE" == snap ]]; then manager=snapd; fi
-          sudo apt-get update
-          sudo apt-get install -y "$manager" xvfb xauth xdotool dbus-x11
-      - name: Install the public stable package and report its version
-        run: |
-          set -euo pipefail
-          if [[ "$PACKAGE" == snap ]]; then
-            sudo systemctl enable --now snapd.socket
-            timeout 120 sudo snap wait system seed.loaded
-            sudo snap install bruno --channel=latest/stable
-            snap list bruno | tee installed.txt
-          else
-            flatpak remote-add --user --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
-            flatpak install --user -y --noninteractive flathub com.usebruno.Bruno
-            flatpak info --user com.usebruno.Bruno | tee installed.txt
-          fi
-          sed 's/^/    /' installed.txt >> "$GITHUB_STEP_SUMMARY"
-      - name: Check for a visible Bruno window on a virtual X11 display
-        run: |
-          set -euo pipefail
-          dbus-run-session -- xvfb-run -a -s "-screen 0 1440x900x24" bash -eu <<'CHECK'
-          if [[ "$PACKAGE" == snap ]]; then
-            snap run bruno >launch.log 2>&1 &
-          else
-            flatpak run --user com.usebruno.Bruno >launch.log 2>&1 &
-          fi
-          pid=$!
-          trap 'kill "$pid" 2>/dev/null || true' EXIT
-          for attempt in {1..60}; do
-            if xdotool search --onlyvisible --name '[Bb]runo' >/dev/null; then
-              sleep 3
-              if xdotool search --onlyvisible --name '[Bb]runo' >/dev/null; then
-                echo "Found a visible Bruno window." | tee -a "$GITHUB_STEP_SUMMARY"
-                exit 0
-              fi
-            fi
-            sleep 1
-          done
-          tail -100 launch.log
           echo "::error::No persistent visible window with Bruno in its title. Check the display, sandbox and launch logs."
           exit 1
           CHECK
