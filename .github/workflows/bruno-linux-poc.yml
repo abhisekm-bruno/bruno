@@ -4,6 +4,110 @@ on:
   workflow_dispatch:
 
 permissions: {}
+name: Bruno Linux package POC
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  smoke:
+    name: Ubuntu x64 / ${{ matrix.package }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        package: [snap, flatpak]
+    env:
+      PACKAGE: ${{ matrix.package }}
+    steps:
+      - name: Prepare virtual display and package manager
+        run: |
+          set -euxo pipefail
+          dpkg --print-architecture
+          manager=flatpak
+          if [[ "$PACKAGE" == snap ]]; then manager=snapd; fi
+          sudo apt-get update
+          sudo apt-get install -y "$manager" xvfb xauth xdotool dbus-x11
+          if [[ "$PACKAGE" == snap ]]; then
+            sudo apt-get install -y dbus-user-session
+          fi
+      - name: Install the public stable package and report its version
+        run: |
+          set -euo pipefail
+          if [[ "$PACKAGE" == snap ]]; then
+            sudo systemctl enable --now snapd.socket
+            timeout 120 sudo snap wait system seed.loaded
+            sudo snap install bruno --channel=latest/stable
+            snap list bruno | tee installed.txt
+          else
+            flatpak remote-add --user --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
+            flatpak install --user -y --noninteractive flathub com.usebruno.Bruno
+            flatpak info --user com.usebruno.Bruno | tee installed.txt
+          fi
+          sed 's/^/    /' installed.txt >> "$GITHUB_STEP_SUMMARY"
+      - name: Check for a visible Bruno window on a virtual X11 display
+        run: |
+          set -euo pipefail
+          session=(dbus-run-session --)
+          if [[ "$PACKAGE" == snap ]]; then
+            # Snap needs the real user bus to create its systemd scope.
+            session=()
+            uid=$(id -u)
+            sudo loginctl enable-linger "$(id -un)"
+            sudo systemctl start "user@${uid}.service"
+            export XDG_RUNTIME_DIR="/run/user/$uid"
+            export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+            systemctl --user start dbus.socket
+            test -S "$XDG_RUNTIME_DIR/bus"
+            systemctl --user show-environment >/dev/null
+            snap connections bruno
+          fi
+          "${session[@]}" xvfb-run -a -s "-screen 0 1440x900x24" bash -eu <<'CHECK'
+          if [[ "$PACKAGE" == snap ]]; then
+            # Start under the runner's user manager, outside the hosted agent service.
+            systemd-run --user --wait --pipe --collect --unit=bruno-poc \
+              --setenv=DISPLAY="$DISPLAY" --setenv=XAUTHORITY="$XAUTHORITY" \
+              --setenv=DBUS_SESSION_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS" \
+              --setenv=XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
+              /usr/bin/snap run bruno >launch.log 2>&1 &
+          else
+            flatpak run --user com.usebruno.Bruno >launch.log 2>&1 &
+          fi
+          pid=$!
+          cleanup() {
+            if [[ "$PACKAGE" == snap ]]; then
+              systemctl --user stop bruno-poc.service 2>/dev/null || true
+            fi
+            kill "$pid" 2>/dev/null || true
+          }
+          trap cleanup EXIT
+          for attempt in {1..60}; do
+            if xdotool search --onlyvisible --name '[Bb]runo' >/dev/null; then
+              sleep 3
+              if xdotool search --onlyvisible --name '[Bb]runo' >/dev/null; then
+                echo "Found a visible Bruno window." | tee -a "$GITHUB_STEP_SUMMARY"
+                exit 0
+              fi
+            fi
+            if [[ "$PACKAGE" == snap ]] && ! kill -0 "$pid" 2>/dev/null; then
+              status=0
+              wait "$pid" || status=$?
+              echo "::error::Snap launcher exited early (status $status)."
+              break
+            fi
+            sleep 1
+          done
+          tail -100 launch.log
+          if [[ "$PACKAGE" == snap ]]; then
+            systemctl --user --failed --no-pager || true
+            sudo journalctl -u snapd -n 20 --no-pager || true
+          fi
+          echo "::error::No persistent visible window with Bruno in its title. Check the display, sandbox and launch logs."
+          exit 1
+          CHECK
 
 jobs:
   smoke:
