@@ -9,7 +9,7 @@ jobs:
   smoke:
     name: Ubuntu x64 / ${{ matrix.package }}
     runs-on: ubuntu-24.04
-    # A snap cache miss can mean a slow ~1 GB download; a cache hit installs in seconds.
+    # Some snaps download slowly from the store's CDN, so snap gets a longer budget.
     timeout-minutes: ${{ matrix.package == 'snap' && 60 || 15 }}
     strategy:
       fail-fast: false
@@ -49,75 +49,87 @@ jobs:
             printf '%s\n' "$info" >&2
             return 1
           }
+          # snap download does not resolve dependencies, so list Bruno's runtime snaps.
           # Install order: snapd first, then bases, then content providers, then Bruno.
-          key="snap-$(uname -m)"
           manifest=""
           for name in snapd bare core24 gtk-common-themes mesa-2404 gnome-46-2404 bruno; do
             rev=$(stable_rev "$name")
-            key+="-$name-$rev"
             manifest+="$name=$rev "
             if [[ "$name" == bruno ]]; then bruno_rev=$rev; fi
           done
-          echo "Cache key: $key"
+          echo "Stable revisions: $manifest"
           {
-            echo "key=$key"
             echo "manifest=$manifest"
             echo "bruno_rev=$bruno_rev"
           } >> "$GITHUB_OUTPUT"
-      - name: Restore cached snaps
-        id: cache
+      - name: Download snaps from the store in parallel
         if: matrix.package == 'snap'
-        # Exact key only: restore-keys would bring back an older revision.
-        uses: actions/cache/restore@v4
-        with:
-          path: snap-cache
-          key: ${{ steps.revs.outputs.key }}
-      - name: Download snaps from the store (cache miss)
-        if: matrix.package == 'snap' && steps.cache.outputs.cache-hit != 'true'
         env:
           SNAPS: ${{ steps.revs.outputs.manifest }}
         run: |
           set -euo pipefail
-          mkdir -p snap-cache
-          cd snap-cache
-          for entry in $SNAPS; do
-            name=${entry%=*}
-            rev=${entry#*=}
-            start=$SECONDS
+          mkdir -p snaps
+          cd snaps
+          # One shared budget, so a slow snap fails here with logs instead of at the job timeout.
+          deadline=$(( $(date +%s) + 50 * 60 ))
+          download() {
+            local name=$1 rev=$2 start remaining status
+            start=$(date +%s)
             for attempt in 1 2 3; do
-              if timeout 30m snap download --channel=latest/stable "$name" >download.log 2>&1; then break; fi
-              cat download.log
-              if (( attempt == 3 )); then
-                echo "::error::Downloading the $name snap failed 3 times."
-                exit 1
+              remaining=$(( deadline - $(date +%s) ))
+              if (( remaining <= 0 )); then
+                echo "::error::Ran out of time downloading the $name snap."
+                return 1
+              fi
+              status=0
+              timeout "$remaining" snap download --channel=latest/stable "$name" >"$name.log" 2>&1 || status=$?
+              if (( status == 0 )); then break; fi
+              cat "$name.log"
+              if (( status == 124 || attempt == 3 )); then
+                echo "::error::Downloading the $name snap failed (exit $status) after $(( $(date +%s) - start ))s."
+                return 1
               fi
               echo "::warning::Downloading the $name snap failed on attempt $attempt. Retrying in $((30 * attempt)) seconds."
               sleep $((30 * attempt))
             done
             if [[ ! -f "${name}_${rev}.snap" || ! -f "${name}_${rev}.assert" ]]; then
-              ls -la
               echo "::error::Expected ${name}_${rev}.snap. The store revision changed during the run; re-run the workflow."
-              exit 1
+              return 1
             fi
-            echo "Downloaded ${name}_${rev}.snap ($(du -h "${name}_${rev}.snap" | cut -f1)) in $((SECONDS - start))s"
+            echo "Downloaded ${name}_${rev}.snap ($(du -h "${name}_${rev}.snap" | cut -f1)) in $(( $(date +%s) - start ))s"
+          }
+          # The downloads are silent, so show partial file sizes every minute.
+          report_progress() {
+            while sleep 60; do
+              echo "--- $(date -u +%H:%M:%S) still downloading:"
+              du -h ./*.partial 2>/dev/null || true
+            done
+          }
+          report_progress &
+          reporter=$!
+          pids=()
+          for entry in $SNAPS; do
+            download "${entry%=*}" "${entry#*=}" &
+            pids+=("$!")
           done
-          rm -f download.log ./*.partial
-      - name: Save snaps to the cache
-        if: matrix.package == 'snap' && steps.cache.outputs.cache-hit != 'true'
-        # Saved straight after download, so a later failed step does not force a re-download.
-        uses: actions/cache/save@v4
-        with:
-          path: snap-cache
-          key: ${{ steps.revs.outputs.key }}
+          failed=0
+          for pid in "${pids[@]}"; do
+            if ! wait "$pid"; then failed=1; fi
+          done
+          kill "$reporter" 2>/dev/null || true
+          rm -f ./*.log
+          if (( failed )); then
+            echo "::error::At least one snap download failed."
+            exit 1
+          fi
       - name: Install the public stable package and report its version
         env:
           SNAPS: ${{ steps.revs.outputs.manifest }}
           BRUNO_REV: ${{ steps.revs.outputs.bruno_rev }}
-          CACHE_HIT: ${{ steps.cache.outputs.cache-hit == 'true' && 'hit' || 'miss' }}
         run: |
           set -euo pipefail
           if [[ "$PACKAGE" == snap ]]; then
-            cd snap-cache
+            cd snaps
             for entry in $SNAPS; do
               name=${entry%=*}
               rev=${entry#*=}
@@ -137,7 +149,6 @@ jobs:
               exit 1
             fi
             snap list bruno | tee installed.txt
-            echo "Snap cache: $CACHE_HIT (stable revision $BRUNO_REV)" | tee -a installed.txt
           else
             flatpak remote-add --user --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
             flatpak install --user -y --noninteractive flathub com.usebruno.Bruno
