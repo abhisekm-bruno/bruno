@@ -10,7 +10,7 @@ import {
 import { openWorkspaceFromDialog, buildCommonLocators, buildMockServerLocators } from '../../pages';
 import { expandApiSpecsSection, openApiSpecRowMenu, chooseApiSpecRowAction } from '../../pages/api-spec';
 import { buildTitleBarLocators } from '../../pages/app-shell/title-bar';
-import { waitForReadyPage, stubOpenDirectoryDialog } from '../../utils';
+import { waitForReadyPage, stubOpenDirectoryDialog, seedApprovedSyncSource } from '../../utils';
 
 const OPENAPI_FIXTURES = path.resolve(__dirname, '..', 'import', 'openapi', 'fixtures');
 const COMPREHENSIVE_TITLE = 'Comprehensive API Test Collection';
@@ -27,9 +27,7 @@ const revealLabel = REVEAL_LABELS[process.platform] ?? 'Reveal in File Manager';
 
 const buildPreferences = ({ mockServer }: { mockServer: boolean }) => JSON.stringify({
   preferences: {
-    onboarding: { hasLaunchedBefore: true, hasSeenWelcomeModal: true },
-    beta: { 'mock-server': mockServer },
-    _migrations: { mockServerBetaOnByDefault: true }
+    onboarding: { hasLaunchedBefore: true, hasSeenWelcomeModal: true }
   }
 }, null, 2);
 
@@ -118,8 +116,9 @@ const seedWorkspace = async (createTmpDir: CreateTmpDir, { mockServer = true, wi
       version: '1',
       name: SYNCED_COLLECTION,
       type: 'collection',
-      openapi: [{ sourceUrl: '../../specs/examples.yaml', groupBy: 'tags', autoCheck: false }]
+      openapi: [{ sourceUrl: '../../specs/examples.yaml', groupBy: 'tags' }]
     }, null, 2));
+    seedApprovedSyncSource(userDataPath, collectionPath, '../../specs/examples.yaml');
   }
 
   return { userDataPath, workspacePath };
@@ -164,7 +163,6 @@ test.describe('API spec row context menu', () => {
           'delete'
         ]);
         await expect(menu.menuItem('create-mock-server')).toContainText('Create Mock Server');
-        await expect(menu.menuItem('create-mock-server')).toContainText('Beta');
         await expect(menu.menuItem('remove')).toHaveText('Remove');
         await expect(menu.menuItem('reveal')).toHaveText(revealLabel);
         await expect(menu.menuItem('delete')).toHaveClass(/delete-item/);
@@ -202,21 +200,6 @@ test.describe('API spec row context menu', () => {
         await chooseApiSpecRowAction(page, 'notes', 'generate-collection');
         await expect(toast.byMessage('This file is not a valid OpenAPI document')).toBeVisible();
         await expect(importStep.locationModal()).toHaveCount(0);
-      });
-    } finally {
-      await closeElectronApp(app);
-    }
-  });
-
-  test('hides Create Mock Server when the beta flag is off', async ({ launchElectronApp, createTmpDir }) => {
-    test.setTimeout(60000);
-    const { app, page, menu } = await launchOnWorkspace(launchElectronApp, createTmpDir, { mockServer: false });
-
-    try {
-      await test.step('The menu has no mock server entry', async () => {
-        await openApiSpecRowMenu(page, COMPREHENSIVE_TITLE);
-        await expect(menu.menuItems()).toHaveCount(6);
-        await expect(menu.menuItem('create-mock-server')).toHaveCount(0);
       });
     } finally {
       await closeElectronApp(app);
